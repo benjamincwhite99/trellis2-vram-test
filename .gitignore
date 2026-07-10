@@ -1,0 +1,22 @@
+# job outputs + local worker runs (heavy; volume/local disk is their home)
+outputs/
+jobs/
+jobs-ai/
+# local experiments (TripoSR venv etc.) — separate track, not part of this pipeline
+work/
+# local tooling state
+.claude/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+# model weights (re-downloaded by the worker/image build, not source)
+checkpoints/
+# OpenMVS auto-logs (written to whatever cwd it's invoked from, not always jobs/)
+TextureMesh-*.log
+DensifyPointCloud-*.log
+ReconstructMesh-*.log
+RefineMesh-*.log
+InterfaceCOLMAP-*.log
+.venv-*/
+experiments/detail-recovery/out/

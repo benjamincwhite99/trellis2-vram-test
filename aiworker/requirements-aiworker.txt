@@ -1,0 +1,35 @@
+# aiworker python deps (Phase 0). torch/torchvision/xformers are installed
+# separately by setup_env.sh from the cu132 wheel index; rembg/onnxruntime too.
+# Exact resolved versions are pinned post-build into ENVIRONMENT.md (pip freeze).
+
+# TRELLIS.2 setup.sh --basic runtime set (known-good Modal chain, minus
+# gradio/tensorboard):
+imageio
+imageio-ffmpeg
+tqdm
+easydict
+opencv-python-headless
+trimesh
+transformers
+pandas
+lpips
+zstandard
+pillow
+kornia
+timm
+einops
+huggingface_hub
+safetensors
+accelerate
+
+# utils3d — pinned commit from TRELLIS.2's own setup.sh
+git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
+
+# aiworker stages (frame scoring / dedup / repair / metrics / QA)
+numpy
+scipy
+imagehash
+pillow-heif
+pymeshfix==0.18.1   # pinned: .points/.faces is its only array API we rely on
+open3d              # printability self-intersection check (needs python 3.11)
+pytest              # local CPU gate suite (aiworker/tests)

@@ -1,0 +1,6 @@
+{
+  "references": [
+    {"name": "phoenix", "input": "IMG_1901.MOV"},
+    {"name": "sneaker", "input": "IMG_1929.MOV"}
+  ]
+}

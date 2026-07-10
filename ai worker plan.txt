@@ -1,0 +1,158 @@
+# AI Reconstruction Worker (`aiworker/`) — TRELLIS.2 geometry-only → printable STL (local RTX 5070 Ti)
+
+## Context
+
+The existing photogrammetry pipeline (reconstruction_pipeline.py) produces good results but takes ~25 min with 84% of wall time in dense stereo, and struggles on low-texture common objects. Ben's prior TRELLIS.2 research (repo `trellis2-vram-test`, reviewed in full) proved TRELLIS.2-4B generates high-detail geometry from a handful of clean object views in ~1–10 min, including a working multi-view port (sampler injection) with 7 documented bug fixes.
+
+This plan creates a **new, dedicated AI-reconstruction worker** alongside — never merged with — the photogrammetry pipeline. Geometry-only (no UVs, no baking, no texture export), watertight binary STL scaled for printing, <20 min end-to-end for 24–40 input views.
+
+**Locked decisions (user-approved 2026-07-07):**
+- Compute: **local workstation** — RTX 5070 Ti 16GB (Blackwell sm_120), WSL2 Ubuntu 24.04, ~40GB WSL RAM. TRELLIS.2 `low_vram=True` peak is ~6.5GB (validated) → fits comfortably; ~32GB system RAM requirement met.
+- Backend v1: **TRELLIS.2-4B multi-view sampler injection** (Ben's validated port). **ReconViaGen v0.5** (ICLR 2026, VGGT+TRELLIS.2 fusion, MIT) as a later A/B behind the same interface.
+- Code home: **this repo, new top-level `aiworker/` directory**, zero imports from `reconstruction_pipeline.py` (shared helpers lifted/copied).
+- `reconstruction_pipeline.py`, `gui/`, `eval/baselines`, `eval/references.json` remain 100% untouched.
+
+## SOTA re-evaluation (July 2026)
+
+| Stage | Verdict |
+|---|---|
+| Reconstruction model | **TRELLIS.2-4B stays v1** — top open geometry model (O-Voxel, cascade to 1536³, complex topology). Hunyuan3D 3.x leads on textures (irrelevant here); Hi3DGen/Sparc3D/Direct3D-S2 are single-image only. **ReconViaGen** is the one genuine upgrade candidate: VGGT reconstruction prior (real poses from your photos) + TRELLIS.2 generation prior, official multi-view fusion in v0.5. Caveat: ~18GB VRAM for 16 views > our 16GB card → Phase D spike must test reduced views/offload, or rent one cloud GPU-day for the A/B. Hunyuan3D-2mv (native 4-view, 1.1B, ~6GB) noted as a possible third backend, not v1. |
+| Multi-view fusion | Keep sampler injection with all documented fixes: `ss_mode='stochastic'` **locked** (multidiffusion collapses vertex count), cascade pipeline_type, `preprocess_image=True` canonical framing. Conditioning count `n_cond` (4–16) is a tunable; 24–40 views feed *selection*, not conditioning. |
+| Background removal | **Upgrade u2net/isnet → BiRefNet** (`rembg` session `birefnet-general`; briaai/RMBG-2.0 is gated). Mask edge = geometry edge. SAM2.1 video mask propagation = Phase C experiment (SAM2 checkpoint + box-prompt pattern already proven locally in the photogrammetry worker). |
+| Frame selection | Extend existing scorer (LapVar/Tenengrad/pHash/ORB, lifted) with motion-blur floor, occlusion QA, and **viewpoint-diversity binning via optical-flow azimuth proxy** (activates the never-built `flow_bins` sketch). Two-tier: 24–40 coverage pool → 4–16 canonical conditioning views. |
+| Texturing | **Deleted entirely.** Plus Phase C `decode_shape_only`: TRELLIS.2 shape-only mode currently still runs the tex sampler and discards it — skipping it + the texture bake reclaims 2–4 min/run. |
+| STL/repair | Keep the photogrammetry repair ladder / fail-closed gate / print transform / mesh_metrics (lifted). o_voxel's remesh+decimate handles the ~200k-face print budget. |
+| Eval | `eval/_common.py` metric layer (chamfer_permille:47, flatten:16) is pipeline-agnostic — reused read-only; aiworker gets its own references/baselines under `aiworker/eval/`. |
+
+**Validated baselines (A10G, from Ben's research; 5070 Ti estimated 20–30% faster):** low_vram peak ~6.5GB; single image 512³ ~70–100s, 1024³ ~60–140s; multi-view cascade stochastic ~10 min; multidiffusion+slat50 quality preset 20–30 min (over budget → opt-in only).
+
+## Phase 0 — Local environment build (the gating work item)
+
+New isolated WSL venv (e.g. `~/aiworker/.venv`, Python 3.11 — do **not** touch the photogrammetry venv). Steps, adapted from the known-good Modal build chain in `modal_vram_test_t2.py`:
+
+1. torch/torchvision cu13x wheels (the box already runs torch 2.12.1+cu132 for SAM2 — same index).
+2. `TORCH_CUDA_ARCH_LIST="12.0"` builds of the 5 CUDA extensions, same order/pins as the Modal script: nvdiffrast v0.4.0 → nvdiffrec (JeffreyXiang renderutils fork) → CuMesh → FlexGEMM → `/opt/trellis2`-style TRELLIS.2 clone + o-voxel. `ATTN_BACKEND=xformers` (avoid flash-attn compile fight).
+3. Python deps per TRELLIS.2 setup.sh --basic (list already in the Modal script) + `rembg[cpu]` with `birefnet-general` session pre-downloaded + ffmpeg (already present).
+4. HF auth: `facebook/dinov3-vitl16-pretrain-lvd1689m` is gated — `huggingface-cli login` with Ben's existing token (same one as the Modal secret); `microsoft/TRELLIS.2-4B` snapshot (~several GB) cached to `~/.cache/huggingface`.
+5. Apply the 3 runtime patches (`_patch_trellis2`): DINOv3 `model.model.layer` fix, BiRefNet stub, pipeline.json dinov3 name — as a checked-in patch step in the worker, not manual edits.
+6. Smoke: single clean PNG → `pipe.run(...)` 512 → vertices printed → done. Record versions (pip freeze) into `aiworker/ENVIRONMENT.md`.
+
+Risk: sm_120 extension compiles are the riskiest step (the audit flagged Blackwell builds). Mitigations: pinned commits from the proven Modal chain; xformers backend; if any extension refuses sm_120, `TORCH_CUDA_ARCH_LIST="12.0+PTX"` and upstream issue check; worst case run that extension's op on CPU path or defer to a rented GPU while fixing.
+
+## Module layout
+
+```
+aiworker/
+  README.md                    — runbook: WSL commands, presets, job layout
+  ENVIRONMENT.md               — Phase 0 build log + pinned versions
+  setup_env.sh                 — Phase 0 script (venv, pins, extension builds, HF snapshot)
+  requirements-aiworker.txt    — pinned python deps (torch installed separately by setup_env.sh)
+  cli.py                       — entrypoint: python cli.py --input <video|photos|zip>
+                                 [--preset fast|default|quality] [--backend trellis2_mv]
+                                 [--n-cond 8] [--seed 42] [--target-size-mm 100]
+                                 [--job-dir jobs-ai/<id>] — resumable
+  worker.py                    — run_job(): stage runner, AiCtx, manifest resume,
+                                 StageError A1xx–A5xx, per-stage logs/timings
+  params.py                    — PRESETS fast|default|quality, JobParams validation
+  stages/
+    ingest.py                  — validate_input, extract_video_frames [:322-341],
+                                 ingest_photos_as_frames
+    frame_select.py             — score_frame(bgr) [:367-407 lifted pure], estimate_azimuth_track,
+                                 select_coverage_pool (tier 1), select_cond_views (tier 2)
+    matting.py                 — MattingSession(birefnet-general), matte_views, clean_mask, mask_qa
+    generate.py                — backend dispatch, cond-view archive, backend manifest
+    postprocess.py             — repair_mesh [:1234-1269], keep_largest_component, decimate_to,
+                                 print_transform [:1637-1657 minus RANSAC], printability
+                                 [:1660-1679], export_stl_gated [:1682-1720]
+    report.py                  — quality.json aggregation (flatten-compatible)
+  backends/
+    base.py                    — Backend ABC + BackendParams + BackendResult
+    trellis2_mv.py             — verbatim _patch_trellis2 + _add_multi_image copies; model load
+                                 once per process (kept warm across jobs in a long-lived run)
+    reconviagen.py             — Phase D stub
+  shared/
+    mesh_metrics.py            — VENDORED copy of mesh_metrics.py; note: repo version imports
+                                 _smooth_offsets from reconstruction_pipeline (mesh_metrics.py:68)
+                                 → vendor that 18-line numpy/scipy helper [:1337-1354] locally
+    io_utils.py                — jwrite, stage-log sh(), StageError
+  eval/
+    references.json            — phoenix=IMG_1901.MOV, sneaker=IMG_1929.MOV
+    run_ai_eval.py             — N-run variance + A/B (local subprocess, mirrors eval/eval_run.py);
+                                 reuses repo eval/_common.py read-only (sys.path);
+                                 writes only under aiworker/eval/
+  tests/                       — test_frame_select, test_mask_qa, test_postprocess_gates,
+                                 test_runner_resume, test_import_hygiene
+```
+
+Job dirs under `jobs-ai/` (separate from photogrammetry `jobs/`): `raw/ frames/ selected/ cond_views/ mesh/ exports/model.stl reports/quality.json metadata/manifests/{Stage}.json logs/{Stage}.log`. Pipeline runs inside WSL (GPU); tests run either side. WSL invocation quoting per the established dev-loop notes.
+
+## Stage design (defaults; failure codes A1xx–A5xx)
+
+1. **ValidateInput** — same accept set/ffprobe as photogrammetry; photo floor drops to 1 (warn <4 views).
+2. **ExtractVideoFrames** — `fps = clip(300/dur, 1, 6)`, `-qscale:v 2` (lifted).
+3. **ScoreFrames** — lifted metrics + NEW consecutive-pair LK optical flow @640px → per-frame median horizontal flow (rotation proxy). Photos: flow skipped.
+4. **SelectCoveragePool (tier 1 → 24–40)** — sharpness floor `max(25, min(p35, 100))` + `clip_hi<0.10` (A201 if >70% rejected = motion-blur reject); pHash dedup ≥6; cumulative signed flow = azimuth coordinate → 32 uniform bins → sharpest per bin; degenerate-flow fallback = uniform temporal thinning; A202 if <4 distinct views.
+5. **MatteViews** — birefnet-general on only `min(2*n_cond, 16)` sharpest bin-stratified frames (TRELLIS consumes n_cond, don't matte 40). Alpha post: threshold 128 → largest blob → morph close → fill holes. `mask_qa` occlusion/crop rejection: area_frac ∉ [0.02,0.85], border_touch >0.05, solidity <0.5, multi-blob. onnxruntime GPU EP with CPU fallback (record provider). A301 if none survive.
+6. **SelectCondViews (tier 2 → n_cond=8, 4–16)** — seed sharpest QA-passing view, then farthest-point sampling on azimuth (video) / pHash distance (photos). Full-res RGBA; TRELLIS's own `preprocess_image` does canonical crop/center/premult (never pre-thumbnail).
+7. **GenerateMesh** — `Backend.generate(views, params) -> BackendResult(vertices, faces, timings)`. Defaults: `pipeline_type='1024_cascade'`, `ss_steps=12`, `slat_steps=25`, `ss_mode='stochastic'` (locked), `slat_mode='stochastic'`, `seed=42`, `decimation_target=200_000`. trellis2_mv: `ATTN_BACKEND=xformers`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `low_vram=True`; mesh out via `o_voxel.postprocess.to_glb(...)` → strip material. A401 OOM (one retry at straight `'1024'`); A402 degenerate output <10k raw verts (conditioning-collapse tripwire).
+8. **RepairMesh** — largest component → trimesh fill_holes → guarded pymeshfix (accept only if area ≥0.80× and faces ≥0.5×) → fix_normals. **Taubin default 0 iters** (voxel meshes already smooth; smoothing eats detail) — `smooth_iters` exposed for A/B. Record watertight_before/after + full vendored mesh_quality panel (verifies the "O-Voxel is near-watertight" assumption from telemetry).
+9. **NormalizeForPrint** — lifted print transform minus support-plane RANSAC (no fused cloud): orientation `"as-generated"` v1, longest dim → 100mm, centered XY, min-z → 0. Phase C: `trimesh.poses.compute_stable_poses` record-only → opt-in.
+10. **ExportSTL (fail-closed)** — degenerate/duplicate drop → ladder → hard gate `is_watertight and is_winding_consistent` else A501 (never ship a broken STL) → printability manifest (components, volume, exact self-intersection ≤150k) → binary STL. Pre-decimate to ≤200k faces if backend overshot.
+11. **QualityReport** — record-only metrics tree, no user score v1.
+
+## Runtime budget (RTX 5070 Ti, default preset, video — A10G numbers × ~0.75)
+
+| Stage | Budget |
+|---|---|
+| Validate + extract | 0.5–1.5 min |
+| Score + tier-1 select (+flow) | 1–1.5 min |
+| birefnet × ≤16 views (CPU worst case; GPU EP faster) | 1.5–3 min |
+| Model load (warm HF cache, low_vram) | ~1 min |
+| Sparse structure (ss=12, stochastic) | ~1 min |
+| Shape slat 1024_cascade (slat=25, stochastic) | 4–6 min |
+| Tex slat single-view (wasted; Phase C removes) | 1–1.5 min |
+| Decode + to_glb (200k decim) | 1–2.5 min |
+| Repair + normalize + STL + metrics | 1–2 min |
+| **Total** | **~11–16 min** ✅ |
+
+Presets: **fast** 512/ss12/slat12/n4 (~4–6 min, smoke tests) · **default** above · **quality** 1536_cascade/ss25/slat50/multidiffusion (20–30 min, A/B only — the validated over-budget preset stays opt-in). Stochastic sampling cost is N-independent, so n_cond only adds seconds of get_cond. In a long-lived worker process the model stays loaded, removing the load cost on subsequent jobs.
+
+## Implementation phases
+
+- **Phase 0 — local env build** (above). DoD: single-image 512 smoke run produces a mesh on the 5070 Ti; versions pinned in ENVIRONMENT.md.
+- **Phase A — skeleton E2E, single image → STL.** Package, CLI + runner + manifests + resume, trellis2_mv single-image, matting, postprocess, fail-closed STL, quality.json, local tests. DoD: `python aiworker/cli.py --input photo.jpg --preset fast` (in WSL) → watertight 100mm binary STL.
+- **Phase B — video + two-tier selection + multi-view.** Flow azimuth binning + fallbacks, mask QA, cond selection, run_multi_image stochastic, A-code paths. DoD: IMG_1901.MOV and IMG_1929.MOV → STL in <20 min wall.
+- **Phase C — quality/speed A/Bs.** (1) `decode_shape_only` (inspect o-voxel postprocess; skip tex slat + bake; geometry-identity check vs v1 path); (2) sweeps via run_ai_eval.py: n_cond {4,8,12,16}, slat_steps {25,50}, multidiffusion, 1536_cascade; (3) SAM2.1 video mask-propagation spike vs per-frame birefnet (checkpoint already at checkpoints/sam2.1_hiera_tiny.pt); (4) stable-pose orientation.
+- **Phase D — ReconViaGen spike** behind the Backend interface. VRAM caveat: ~18GB for 16 views > 16GB card → test reduced views/CPU offload first; if it can't fit, rent a single cloud GPU-day for the A/B before deciding whether it earns an offload port.
+
+Implementation begins with Phase 0 immediately after approval.
+
+## Test & verification
+
+- **Local, no GPU** (test_gates.py style, synthetic fixtures): frame-selection gates (blur floor A201, dedup, azimuth binning on synthetic flow, degenerate-flow fallback, photo path); mask QA rejects (border-touch/tiny/multi-blob); postprocess gates (holed/inverted/two-body primitives → repair outcomes, fail-closed STL gate, 100mm/z=0 transform, binary format); runner resume; import-hygiene test (zero `reconstruction_pipeline` references in aiworker/).
+- **GPU smokes (WSL):** Phase A photo fast-preset; Phase B both reference MOVs at default preset, wall time recorded per stage.
+- **Eval discipline:** `run_ai_eval.py -n 3` (seeds 42/43/44) on phoenix pins the aiworker variance envelope **before** any A/B claim; all artifacts under `aiworker/eval/`; existing `eval/baselines` untouched.
+- **Regression guard for the old pipeline:** `python test_gates.py` stays green (nothing it covers is modified).
+
+## Risks & mitigations
+
+1. **sm_120 CUDA-extension builds fail** (top risk) → pinned known-good chain from the Modal script, xformers backend, `+PTX` fallback, upstream issue check; rented GPU as last-resort unblock.
+2. Gated DINOv3 weights → HF login with existing token during Phase 0, verified before anything else.
+3. o_voxel shape-only export unknown → v1 uses proven to_glb+strip; Phase C behind a flag with identity check.
+4. ss_mode regression → hard-locked stochastic + A402 vertex tripwire.
+5. Occluded/bad views poison DINOv3 fusion → mask QA rejection, n_cond ≤16, canonical framing.
+6. Remesh/decimation breaking watertightness → repair ladder + fail-closed gate + telemetry.
+7. Wrong print orientation → honest "as-generated" v1; stable-pose Phase C.
+8. onnxruntime-GPU/CUDA mismatch → CPU birefnet session as guaranteed fallback.
+9. Faces/humans → boxes (validated) → documented; optional record-only face-detect warning later.
+10. WSL idle-suspend during long eval runs → run N-run evals in one WSL invocation (established gotcha).
+11. VRAM headroom: low_vram ~6.5GB peak leaves room, but 1536_cascade decoder is heavier — treat quality preset OOM as expected/handled (A401 retry ladder).
+12. Eval contamination → aiworker eval fully separated; `eval/baselines` and `eval/references.json` untouched.
+
+## Critical reference files
+
+- `scratchpad/trellis2-vram-test/modal_vram_test_t2.py` (also at github.com/benjamincwhite99/trellis2-vram-test) — build chain, 3 runtime patches, multi-view port (copy verbatim)
+- [reconstruction_pipeline.py](reconstruction_pipeline.py) — lift sources :322-341, :367-467, :752-800, :1234-1269, :1337-1354, :1637-1720 (never imported)
+- [mesh_metrics.py](mesh_metrics.py) — vendor with de-coupled `_smooth_offsets`
+- [eval/_common.py](eval/_common.py) — chamfer_permille:47 / flatten:16, read-only reuse
+- [WORKER-PORT-LOG.md](WORKER-PORT-LOG.md) — authoritative WSL environment notes (venv, CUDA, paths)
